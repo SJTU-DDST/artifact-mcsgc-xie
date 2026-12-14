@@ -62,8 +62,6 @@ void cdma_init_ptrs()
     cdma_lock = &m->cdma_lock;
 }
 
-bool cdma_init_bd_ring();
-
 bool cdma_init()
 {
     uint32_t status;
@@ -87,9 +85,7 @@ bool cdma_init()
 
     XAxiCdma_IntrDisable(cdma_inst, XAXICDMA_XR_IRQ_ALL_MASK);
 
-    cdma_init_bd_ring();
-
-    return cdma_check_error();
+    return cdma_init_bd_ring() && cdma_check_error();
 }
 
 
@@ -110,42 +106,53 @@ bool cdma_init_bd_ring()
                 XAXICDMA_BD_MINIMUM_ALIGNMENT,bd_cnt);
     if (status != XST_SUCCESS) {
         xil_printf("XAxiCdma_BdRingCreate failed, status = %d\n", status);
+        return false;
     }
 
     XAxiCdma_BdClear(&BdTemplate);
-	status = XAxiCdma_BdRingClone(cdma_inst, &BdTemplate);
-	if (status != XST_SUCCESS) {
-		xil_printf("Clone BD ring failed %d\r\n", status);
-	}
-
-    return cdma_check_error(); 
-}
-
-#define CDMA_RESET_TIMEOUT_US 1000000
-bool cdma_reset()
-{
-    int status;
-    unsigned long long timeout_us = CDMA_RESET_TIMEOUT_US;
-
-    XAxiCdma_Reset(cdma_inst);
-    while (timeout_us && !XAxiCdma_ResetIsDone(cdma_inst)){
-        nsleep(1*1000);
-        timeout_us -= 1;
+    status = XAxiCdma_BdRingClone(cdma_inst, &BdTemplate);
+    if (status != XST_SUCCESS) {
+        xil_printf("Clone BD ring failed %d\r\n", status);
+        return false;
     }
 
-    XAxiCdma_IntrDisable(cdma_inst, XAXICDMA_XR_IRQ_ALL_MASK);
-    
-    cdma_init_bd_ring();
-
-    cdma_status = 0;
-    curr_hw_bd_ptr = NULL;
-    
-    return cdma_check_error();
+    return true;
 }
 
 static void reset_sg_handler_fifo(XAxiCdma *cdma_instance)
 {
     cdma_instance->SgHandlerHead = cdma_instance->SgHandlerTail;
+}
+
+#define CDMA_RESET_TIMEOUT_US 1000000
+/* Failed SG attempts still own the lock. Rebuild the ring before releasing it. */
+void cdma_abort_sg(void)
+{
+    unsigned int timeout_us = CDMA_RESET_TIMEOUT_US;
+    bool ready = false;
+
+    XAxiCdma_Reset(cdma_inst);
+    while (timeout_us && !XAxiCdma_ResetIsDone(cdma_inst)) {
+        nsleep(1000);
+        timeout_us--;
+    }
+
+    if (XAxiCdma_ResetIsDone(cdma_inst)) {
+        XAxiCdma_IntrDisable(cdma_inst, XAXICDMA_XR_IRQ_ALL_MASK);
+        reset_sg_handler_fifo(cdma_inst);
+        /* Do not start another implicit reset if the fault persists. */
+        ready = cdma_init_bd_ring() && !cdma_get_error(cdma_inst);
+    } else {
+        xil_printf("SG CDMA reset timed out\n");
+    }
+
+    bd_submitted = 0;
+    bd_done = 0;
+    curr_hw_bd_ptr = NULL;
+    spinlock_release(cdma_lock);
+
+    /* This firmware has no error completion for a failed migration. */
+    ASSERT(ready);
 }
 
 uint64_t cdma_transfer(volatile void *dst, volatile void *src, size_t size, bool flush_src,
@@ -210,8 +217,6 @@ static int CheckSgTransferCompletion(XAxiCdma *InstancePtr, int *Done, int *Erro
         //         XAxiCdma_BdGetDstBufAddr(BdPtr),
         //         XAxiCdma_BdGetLength(BdPtr));
         *Error = 1;
-        bd_submitted = 0;
-        bd_done = 0;
         // ASSERT(0);
 		return 0;
 	}
@@ -316,21 +321,17 @@ static uint32_t do_sg_transfer(struct sg_descriptor *sgd, bool synchronous)
     if(!synchronous)
         return XST_SUCCESS;
 
-    while(timeout_us){
-        if((CheckSgTransferCompletion(cdma_inst, &done, 
-            &error) >= sgd->nr_transfers) && !error){
+    while (timeout_us) {
+        if (CheckSgTransferCompletion(cdma_inst, &done, &error) >= sgd->nr_transfers)
+            return XST_SUCCESS;
+        if (error)
             break;
-        }
         timeout_us--;
-        nsleep(1*1000);
+        nsleep(1000);
     }
 
-    if(error){
-        xil_printf("SG transfer failed\n");
-        return XST_FAILURE;
-    }
-
-    return XST_SUCCESS;
+    xil_printf("SG transfer failed or timed out\n");
+    return XST_FAILURE;
 }
 
 uint64_t cdma_transfer_sg(struct sg_descriptor *sgd, bool flush_src, 
@@ -344,8 +345,9 @@ uint64_t cdma_transfer_sg(struct sg_descriptor *sgd, bool flush_src,
 
     spinlock_acquire(cdma_lock);
 
-    if (check_error && !cdma_check_error())
-        return 0;
+    /* A bare reset would discard the ring without retiring its descriptors. */
+    if (check_error && cdma_get_error(cdma_inst))
+        goto abort_sg;
 
     ASSERT(sgd->nr_transfers <= CDMA_SG_DESC_MAX);
     if(flush_src)
@@ -359,16 +361,20 @@ uint64_t cdma_transfer_sg(struct sg_descriptor *sgd, bool flush_src,
 
     status = do_sg_transfer(sgd, synchronous);
 
-    if (status != XST_SUCCESS) {
-        cdma_check_error();
-        ASSERT(0);
-        return 0;
+    if (status != XST_SUCCESS)
+        goto abort_sg;
+
+    if (check_error && cdma_get_error(cdma_inst)) {
+        if (synchronous)
+            return 0; /* The last completed BD already released the lock. */
+        goto abort_sg;
     }
 
-    if (check_error && !cdma_check_error())
-        ret = 0;
-
     return ret;
+
+abort_sg:
+    cdma_abort_sg();
+    return 0;
 }
 
 bool cdma_is_busy()

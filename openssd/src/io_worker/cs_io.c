@@ -51,6 +51,18 @@ static bool check_simple_cdma_transfer_done(uint64_t seq)
 static void do_run_sg_csio_req(struct cs_io_req *req);
 #define SG_CDMA_RETRY_MAX_CNT 3
 
+/* Each retry reissues the entire vector, including any previously copied prefix. */
+static void prepare_sg_retry(void)
+{
+    finished_vc_cnt = 0;
+    if (sg_retry_cnt >= SG_CDMA_RETRY_MAX_CNT) {
+        xil_printf("SG transfer failed after %d retries\n", sg_retry_cnt);
+        ASSERT(0);
+    }
+    current_req_retrying = true;
+    sg_retry_cnt++;
+}
+
 static bool check_sg_cdma_transfer_done(uint64_t seq)
 {
     bool done = 0;
@@ -58,19 +70,11 @@ static bool check_sg_cdma_transfer_done(uint64_t seq)
 
     finished_vc_cnt += cdma_sg_transfer_done(current_cs_io_req->cdma_seq, &error);
     done = (finished_vc_cnt == current_cs_io_req->sg_req->sgi.vc_cnt);
-    if(error){
-        if(sg_retry_cnt==SG_CDMA_RETRY_MAX_CNT){
-            xil_printf("SG transfer failed after %d retrys\n", sg_retry_cnt);
-            cdma_print_status();
-            ASSERT(0);
-        }
-        current_req_retrying = 1;
-        sg_retry_cnt++;
-
-        // xil_printf("SG transfer failed, retrying %d-th time\n", sg_retry_cnt);
-        cdma_reset();
+    if (error) {
+        cdma_abort_sg();
+        prepare_sg_retry();
         do_run_sg_csio_req(current_cs_io_req);
-        done = false;
+        return false;
     }
     if (done) {
         assert(!cdma_is_busy());
@@ -151,7 +155,13 @@ static void do_run_sg_csio_req(struct cs_io_req *req)
     // xil_printf("received sg csio request, seq = %lu,"
     //             " nr_transfers=%lu, transfer_size=%lu\n", 
     //         req->seq, sg_desc.nr_transfers, sg_desc.transfer_size);
-    req->cdma_seq = cdma_transfer_sg(&sg_desc, 0, 0, 1, 0);
+    for (;;) {
+        req->cdma_seq = cdma_transfer_sg(&sg_desc, 0, 0, 1, 0);
+        if (req->cdma_seq)
+            return;
+        /* A rejected submission has already aborted and released the lock. */
+        prepare_sg_retry();
+    }
 }
 
 static void run_cs_io_req()
@@ -170,12 +180,13 @@ static void run_cs_io_req()
 
     assert(req->unfinished);
 
-    if(req->is_simple)
+    if (req->is_simple) {
         do_run_simple_csio_req(req);
-    else
+        assert(req->cdma_seq != 0);
+    } else {
         do_run_sg_csio_req(req);
-    
-    assert(req->cdma_seq != 0);
+    }
+
     current_cs_io_req = req;
 }
 

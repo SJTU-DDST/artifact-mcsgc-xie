@@ -27,7 +27,8 @@ void cdma_print_status();
 void cdma_init_ptrs();
 bool cdma_init();
 bool cdma_init_bd_ring();
-bool cdma_reset();
+/* Abort a failed SG attempt while owning the CDMA lock. Consumes the lock. */
+void cdma_abort_sg(void);
 uint64_t cdma_transfer(volatile void *dst, volatile void *src, size_t size, bool flush_src,
                        bool flush_dst, bool check_error, bool synchronous);
 uint64_t cdma_transfer_sg(struct sg_descriptor *sgd, bool flush_src, 
